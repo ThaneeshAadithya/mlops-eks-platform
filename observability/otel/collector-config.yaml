@@ -1,0 +1,103 @@
+# ─────────────────────────────────────────────────────────────
+# OpenTelemetry Collector — AI Platform
+# Collects: traces, metrics, logs from all ML workloads
+# Exports: Tempo (traces) + Mimir (metrics) + Loki (logs)
+# Tail sampling: 100% errors, 100% slow (>2s), 1% rest
+# ─────────────────────────────────────────────────────────────
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otel-collector-ai
+  namespace: observability
+data:
+  config.yaml: |
+    receivers:
+      otlp:
+        protocols:
+          grpc: { endpoint: 0.0.0.0:4317 }
+          http: { endpoint: 0.0.0.0:4318 }
+
+      # GPU metrics via NVIDIA DCGM exporter
+      prometheus:
+        config:
+          scrape_configs:
+            - job_name: dcgm
+              static_configs:
+                - targets: ["dcgm-exporter.gpu-operator.svc:9400"]
+            - job_name: vllm
+              static_configs:
+                - targets: ["llama3-8b.llm-serving.svc:8000"]
+              metrics_path: /metrics
+            - job_name: kserve
+              kubernetes_sd_configs:
+                - role: pod
+                  namespaces: { names: [model-serving] }
+
+    processors:
+      # Enrich every signal with Kubernetes metadata
+      k8sattributes:
+        auth_type: serviceAccount
+        extract:
+          metadata:
+            - k8s.pod.name
+            - k8s.namespace.name
+            - k8s.deployment.name
+            - k8s.node.name
+          labels:
+            - { tag_name: model, key: model, from: pod }
+            - { tag_name: version, key: version, from: pod }
+
+      # Tail sampling — keep 100% of errors and slow, 1% of normal
+      tail_sampling:
+        decision_wait: 10s
+        policies:
+          - name: errors
+            type: status_code
+            status_code: { status_codes: [ERROR] }
+          - name: slow-inference
+            type: latency
+            latency: { threshold_ms: 2000 }
+          - name: probabilistic
+            type: probabilistic
+            probabilistic: { sampling_percentage: 1 }
+
+      batch:
+        send_batch_size: 1000
+        timeout: 5s
+
+      memory_limiter:
+        limit_mib: 512
+        spike_limit_mib: 128
+        check_interval: 1s
+
+    exporters:
+      otlp/tempo:
+        endpoint: tempo.observability.svc:4317
+        tls: { insecure: true }
+
+      prometheusremotewrite:
+        endpoint: http://mimir.observability.svc:9009/api/v1/push
+
+      loki:
+        endpoint: http://loki.observability.svc:3100/loki/api/v1/push
+        labels:
+          attributes:
+            service.name: service
+            k8s.namespace.name: namespace
+            model: model
+
+    service:
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter, k8sattributes, tail_sampling, batch]
+          exporters: [otlp/tempo]
+        metrics:
+          receivers: [otlp, prometheus]
+          processors: [memory_limiter, k8sattributes, batch]
+          exporters: [prometheusremotewrite]
+        logs:
+          receivers: [otlp]
+          processors: [memory_limiter, k8sattributes, batch]
+          exporters: [loki]

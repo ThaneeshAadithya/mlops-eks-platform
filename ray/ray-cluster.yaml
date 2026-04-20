@@ -1,0 +1,82 @@
+# ─────────────────────────────────────────────────────────────
+# Ray Cluster — Distributed Training on EKS
+# Head node: CPU (job scheduling)
+# Worker nodes: GPU (actual training)
+# ─────────────────────────────────────────────────────────────
+
+apiVersion: ray.io/v1
+kind: RayCluster
+metadata:
+  name: ml-training-cluster
+  namespace: kubeflow
+spec:
+  rayVersion: "2.9.0"
+
+  # Head node — job scheduling, no GPU needed
+  headGroupSpec:
+    rayStartParams:
+      dashboard-host: "0.0.0.0"
+      num-cpus: "0"      # head doesn't run tasks
+    template:
+      spec:
+        containers:
+          - name: ray-head
+            image: rayproject/ray-ml:2.9.0
+            resources:
+              requests: { cpu: "2", memory: "4Gi" }
+              limits:   { cpu: "4", memory: "8Gi" }
+            ports:
+              - containerPort: 6379   # Redis
+              - containerPort: 8265   # Dashboard
+              - containerPort: 10001  # Client
+
+  # GPU worker nodes — actual training
+  workerGroupSpecs:
+    - groupName: gpu-workers
+      replicas: 2
+      minReplicas: 1
+      maxReplicas: 8
+
+      rayStartParams:
+        num-gpus: "1"
+
+      template:
+        spec:
+          # Land on Spot training GPU nodes
+          tolerations:
+            - key: workload-type
+              value: training
+              effect: NoSchedule
+          nodeSelector:
+            workload-type: gpu-training
+
+          containers:
+            - name: ray-worker
+              image: rayproject/ray-ml:2.9.0-gpu
+              resources:
+                requests:
+                  cpu: "4"
+                  memory: "16Gi"
+                  nvidia.com/gpu: "1"
+                limits:
+                  cpu: "8"
+                  memory: "32Gi"
+                  nvidia.com/gpu: "1"
+
+              # Checkpoint to S3 — survive Spot interruption
+              env:
+                - name: RAY_CHECKPOINT_DIR
+                  value: s3://ml-checkpoints-prod/ray/
+
+              volumeMounts:
+                - name: shm
+                  mountPath: /dev/shm
+
+          volumes:
+            - name: shm
+              emptyDir:
+                medium: Memory
+                sizeLimit: 8Gi
+
+          # Graceful drain on Spot interruption
+          terminationGracePeriodSeconds: 120

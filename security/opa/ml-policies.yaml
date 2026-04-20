@@ -1,0 +1,125 @@
+# ─────────────────────────────────────────────────────────────
+# OPA Gatekeeper Policies — ML/AI Workloads
+# Enforce GPU resource requests, prevent OOM scenarios
+# ─────────────────────────────────────────────────────────────
+
+# ── Require GPU limits on GPU-requesting pods ─────────────────
+apiVersion: templates.gatekeeper.sh/v1beta1
+kind: ConstraintTemplate
+metadata:
+  name: requiregpulimits
+spec:
+  crd:
+    spec:
+      names:
+        kind: RequireGPULimits
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      rego: |
+        package requiregpulimits
+
+        violation[{"msg": msg}] {
+          container := input.review.object.spec.containers[_]
+          container.resources.requests["nvidia.com/gpu"]
+          not container.resources.limits["nvidia.com/gpu"]
+          msg := sprintf(
+            "Container '%v' requests GPU but has no GPU limit. Set limits.nvidia.com/gpu.",
+            [container.name]
+          )
+        }
+
+---
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: RequireGPULimits
+metadata:
+  name: require-gpu-limits
+spec:
+  enforcementAction: deny
+  match:
+    kinds:
+      - apiGroups: ["apps"]
+        kinds: ["Deployment", "StatefulSet"]
+    namespaces: ["llm-serving", "model-serving"]
+
+---
+# ── Block :latest tag on model serving images ─────────────────
+apiVersion: templates.gatekeeper.sh/v1beta1
+kind: ConstraintTemplate
+metadata:
+  name: nolatesttagonml
+spec:
+  crd:
+    spec:
+      names:
+        kind: NoLatestTagOnML
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      rego: |
+        package nolatesttagonml
+
+        violation[{"msg": msg}] {
+          container := input.review.object.spec.containers[_]
+          endswith(container.image, ":latest")
+          msg := sprintf(
+            "Container '%v' uses ':latest' tag in ML serving. Use explicit model version tags.",
+            [container.name]
+          )
+        }
+
+---
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: NoLatestTagOnML
+metadata:
+  name: no-latest-tag-ml
+spec:
+  enforcementAction: deny
+  match:
+    kinds:
+      - apiGroups: ["serving.kserve.io"]
+        kinds: ["InferenceService"]
+    namespaces: ["model-serving"]
+
+---
+# ── Require GPU memory utilization setting on vLLM ────────────
+apiVersion: templates.gatekeeper.sh/v1beta1
+kind: ConstraintTemplate
+metadata:
+  name: requiregpumemoryutil
+spec:
+  crd:
+    spec:
+      names:
+        kind: RequireGPUMemoryUtil
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      rego: |
+        package requiregpumemoryutil
+
+        violation[{"msg": msg}] {
+          container := input.review.object.spec.containers[_]
+          container.resources.requests["nvidia.com/gpu"]
+          args := container.args
+          not any_arg_has_gpu_util(args)
+          msg := sprintf(
+            "Container '%v' uses GPU but doesn't set --gpu-memory-utilization. Set to 0.85 max.",
+            [container.name]
+          )
+        }
+
+        any_arg_has_gpu_util(args) {
+          arg := args[_]
+          startswith(arg, "--gpu-memory-utilization")
+        }
+
+---
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: RequireGPUMemoryUtil
+metadata:
+  name: require-gpu-memory-util
+spec:
+  enforcementAction: warn
+  match:
+    kinds:
+      - apiGroups: ["apps"]
+        kinds: ["Deployment"]
+    namespaces: ["llm-serving"]

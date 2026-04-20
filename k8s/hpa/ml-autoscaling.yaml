@@ -1,0 +1,95 @@
+# ─────────────────────────────────────────────────────────────
+# HPA + VPA for ML Workloads
+# HPA: scale replicas based on CPU / custom Prometheus metrics
+# VPA: right-size memory/CPU requests (recommendation mode)
+# ─────────────────────────────────────────────────────────────
+
+# ── HPA for KServe model transformer ─────────────────────────
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: fraud-transformer-hpa
+  namespace: model-serving
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: fraud-transformer
+  minReplicas: 2
+  maxReplicas: 20
+
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 60
+
+    # Custom metric: inference RPS via Prometheus adapter
+    - type: Pods
+      pods:
+        metric:
+          name: kserve_requests_per_second
+        target:
+          type: AverageValue
+          averageValue: "50"
+
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 30
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Percent
+          value: 10
+          periodSeconds: 60
+
+---
+# ── VPA for MLflow server — right-size over time ──────────────
+apiVersion: autoscaling.k8s.io/v1
+kind: VerticalPodAutoscaler
+metadata:
+  name: mlflow-vpa
+  namespace: mlflow
+spec:
+  targetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: mlflow
+  updatePolicy:
+    updateMode: "Off"    # recommendation only — don't restart MLflow
+  resourcePolicy:
+    containerPolicies:
+      - containerName: mlflow
+        minAllowed: { cpu: 100m, memory: 256Mi }
+        maxAllowed: { cpu: "4",  memory: 8Gi   }
+
+---
+# ── PodDisruptionBudget — inference must stay available ───────
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: llm-serving-pdb
+  namespace: llm-serving
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: llama3-8b
+
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: model-serving-pdb
+  namespace: model-serving
+spec:
+  minAvailable: "50%"
+  selector:
+    matchLabels:
+      serving.kserve.io/inferenceservice: fraud-detection

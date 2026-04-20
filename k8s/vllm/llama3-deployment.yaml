@@ -1,0 +1,199 @@
+# ─────────────────────────────────────────────────────────────
+# vLLM — Self-hosted LLM Inference on EKS
+# Serves Llama-3 8B on GPU nodes (g5.xlarge)
+# KEDA scales replicas on request queue depth
+#
+# Key failure modes to know:
+# 1. Cold start: 3-5 min to load model weights → set minReplicas: 2
+# 2. GPU OOM: silent CUDA crash → set gpu-memory-utilization: 0.85
+# 3. Spot interruption: use on-demand for inference (stable latency)
+# ─────────────────────────────────────────────────────────────
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: llm-serving
+  labels:
+    istio-injection: enabled
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vllm-server
+  namespace: llm-serving
+  annotations:
+    eks.amazonaws.com/role-arn: "arn:aws:iam::ACCOUNT_ID:role/vllm-irsa-prod"
+
+---
+# ── Deployment ────────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llama3-8b
+  namespace: llm-serving
+  labels:
+    app: llama3-8b
+    model: llama3
+    version: "8b"
+spec:
+  # Never go below 2 — avoid cold start on burst traffic
+  replicas: 2
+  selector:
+    matchLabels:
+      app: llama3-8b
+  template:
+    metadata:
+      labels:
+        app: llama3-8b
+        model: llama3
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: vllm-server
+
+      # Land only on GPU inference nodes
+      tolerations:
+        - key: nvidia.com/gpu
+          value: "true"
+          effect: NoSchedule
+      nodeSelector:
+        workload-type: gpu-inference
+
+      # Init: download model weights from S3 before serving
+      initContainers:
+        - name: model-downloader
+          image: amazon/aws-cli:latest
+          command: ["sh", "-c", "aws s3 sync s3://ml-models-prod/llama3-8b/ /model-cache/llama3-8b/ --no-progress && echo 'Weights ready'"]
+          env:
+            - name: AWS_REGION
+              value: us-east-1
+          volumeMounts:
+            - name: model-cache
+              mountPath: /model-cache
+
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai:v0.4.3
+          command:
+            - python
+            - -m
+            - vllm.entrypoints.openai.api_server
+          args:
+            - --model=/model-cache/llama3-8b
+            - --served-model-name=llama3-8b
+            - --host=0.0.0.0
+            - --port=8000
+            - --tensor-parallel-size=1
+            - --max-model-len=8192
+            # IMPORTANT: Leave 15% headroom — GPU OOM is silent
+            # The pod stays Running but all requests fail
+            - --gpu-memory-utilization=0.85
+            - --disable-log-requests
+
+          ports:
+            - containerPort: 8000
+              name: http
+
+          resources:
+            requests:
+              cpu: "4"
+              memory: "16Gi"
+              nvidia.com/gpu: "1"
+            limits:
+              cpu: "8"
+              memory: "32Gi"
+              nvidia.com/gpu: "1"
+
+          # Cold start takes 3-5 min — long initialDelaySeconds is intentional
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 180
+            periodSeconds: 10
+            failureThreshold: 30
+
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 300
+            periodSeconds: 30
+            failureThreshold: 3
+
+          env:
+            - name: HUGGING_FACE_HUB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: hf-token
+                  key: token
+
+          volumeMounts:
+            - name: model-cache
+              mountPath: /model-cache
+            - name: shm
+              mountPath: /dev/shm
+
+      volumes:
+        - name: model-cache
+          emptyDir:
+            sizeLimit: 50Gi
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 8Gi
+
+      terminationGracePeriodSeconds: 60
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: llama3-8b
+  namespace: llm-serving
+spec:
+  selector:
+    app: llama3-8b
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+  type: ClusterIP
+
+---
+# ── KEDA ScaledObject — autoscale on pending request depth ────
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: llama3-8b-scaler
+  namespace: llm-serving
+spec:
+  scaleTargetRef:
+    name: llama3-8b
+  minReplicaCount: 2      # never cold — keep pool warm
+  maxReplicaCount: 20
+  cooldownPeriod: 300     # 5-min cooldown avoids cold-start churn
+
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus.observability.svc:9090
+        metricName: vllm_pending_requests
+        query: sum(vllm:num_requests_waiting{model_name="llama3-8b"})
+        threshold: "5"    # 1 new replica per 5 queued requests
+
+---
+# ── PodDisruptionBudget — always keep 1 warm replica ──────────
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: llama3-8b-pdb
+  namespace: llm-serving
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: llama3-8b

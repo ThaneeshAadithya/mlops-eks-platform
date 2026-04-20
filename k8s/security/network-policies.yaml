@@ -1,0 +1,147 @@
+# ─────────────────────────────────────────────────────────────
+# Network Policies — ML/AI Namespaces
+# Default deny all, explicit allow per service
+# ─────────────────────────────────────────────────────────────
+
+# ── Default deny all in llm-serving ──────────────────────────
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: llm-serving
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+
+---
+# ── Allow DNS ─────────────────────────────────────────────────
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: llm-serving
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+
+---
+# ── Allow ingress to vLLM from API gateway only ───────────────
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-vllm-ingress
+  namespace: llm-serving
+spec:
+  podSelector:
+    matchLabels:
+      app: llama3-8b
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              name: api-gateway
+        - namespaceSelector:
+            matchLabels:
+              name: istio-system
+      ports:
+        - { protocol: TCP, port: 8000 }
+
+---
+# ── Allow vLLM to access S3 (model weights) and observability ─
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-vllm-egress
+  namespace: llm-serving
+spec:
+  podSelector:
+    matchLabels:
+      app: llama3-8b
+  policyTypes: [Egress]
+  egress:
+    # AWS S3 (model weights via VPC endpoint)
+    - ports: [{ protocol: TCP, port: 443 }]
+    # Observability
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              name: observability
+      ports:
+        - { protocol: TCP, port: 4317 }  # OTel gRPC
+        - { protocol: TCP, port: 9090 }  # Prometheus
+
+---
+# ── Default deny in model-serving ────────────────────────────
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: model-serving
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: model-serving
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+
+---
+# ── Allow KServe model serving ingress ───────────────────────
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-kserve-ingress
+  namespace: model-serving
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              name: istio-system
+      ports:
+        - { protocol: TCP, port: 8080 }
+
+---
+# ── Allow model pods to reach S3 and MLflow ──────────────────
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-model-egress
+  namespace: model-serving
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    # S3, ECR, Secrets Manager via VPC endpoints (HTTPS)
+    - ports: [{ protocol: TCP, port: 443 }]
+    # MLflow tracking
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              name: mlflow
+      ports: [{ protocol: TCP, port: 5000 }]
+    # Observability
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              name: observability
+      ports:
+        - { protocol: TCP, port: 4317 }
+        - { protocol: TCP, port: 9090 }

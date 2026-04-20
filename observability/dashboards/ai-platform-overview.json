@@ -1,0 +1,119 @@
+{
+  "title": "AI Platform — GPU + LLM Overview",
+  "description": "GPU utilization, token throughput, inference latency, model drift",
+  "tags": ["ai-platform", "gpu", "llm", "mlops"],
+  "panels": [
+    {
+      "title": "GPU Memory Utilization %",
+      "type": "gauge",
+      "description": "Alert at 85%. GPU OOM is silent — pod stays Running but requests fail.",
+      "targets": [{
+        "expr": "avg(nvidia_smi_memory_used_bytes / nvidia_smi_memory_total_bytes) * 100",
+        "legendFormat": "GPU Memory %"
+      }],
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "steps": [
+              { "value": 0,  "color": "green" },
+              { "value": 75, "color": "yellow" },
+              { "value": 85, "color": "red" }
+            ]
+          },
+          "max": 100,
+          "unit": "percent"
+        }
+      }
+    },
+    {
+      "title": "GPU Utilization %",
+      "type": "timeseries",
+      "targets": [{
+        "expr": "avg(nvidia_smi_utilization_gpu_ratio) by (node) * 100",
+        "legendFormat": "{{ node }}"
+      }]
+    },
+    {
+      "title": "Token Throughput (tokens/sec)",
+      "type": "stat",
+      "targets": [{
+        "expr": "sum(vllm:tokens_per_second) by (model_name)",
+        "legendFormat": "{{ model_name }}"
+      }]
+    },
+    {
+      "title": "Inference P99 Latency (ms)",
+      "type": "timeseries",
+      "targets": [{
+        "expr": "histogram_quantile(0.99, rate(vllm:e2e_request_latency_seconds_bucket[5m])) * 1000",
+        "legendFormat": "P99 latency"
+      }]
+    },
+    {
+      "title": "Pending Request Queue Depth",
+      "description": "KEDA scales when this exceeds 5. High values = KEDA scaling or GPU saturated.",
+      "type": "timeseries",
+      "targets": [{
+        "expr": "sum(vllm:num_requests_waiting) by (model_name)",
+        "legendFormat": "{{ model_name }}"
+      }]
+    },
+    {
+      "title": "Cost per 1k Tokens (USD)",
+      "type": "stat",
+      "targets": [{
+        "expr": "vllm:cost_per_1k_tokens",
+        "legendFormat": "{{ model_name }}"
+      }],
+      "fieldConfig": {
+        "defaults": { "unit": "currencyUSD" }
+      }
+    },
+    {
+      "title": "Model Inference SLO Compliance",
+      "description": "% of requests completing within 10 seconds",
+      "type": "gauge",
+      "targets": [{
+        "expr": "kserve:slo_compliance_ratio * 100",
+        "legendFormat": "{{ model_name }}"
+      }],
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "steps": [
+              { "value": 0,  "color": "red" },
+              { "value": 95, "color": "yellow" },
+              { "value": 99, "color": "green" }
+            ]
+          },
+          "unit": "percent"
+        }
+      }
+    },
+    {
+      "title": "Model Prediction Score (Drift Monitor)",
+      "description": "Alert if score drifts > 5% from baseline",
+      "type": "timeseries",
+      "targets": [
+        { "expr": "model_prediction_score_avg",      "legendFormat": "Current score" },
+        { "expr": "model_prediction_score_baseline", "legendFormat": "Baseline" }
+      ]
+    },
+    {
+      "title": "Active GPU Nodes",
+      "type": "stat",
+      "targets": [{
+        "expr": "count(kube_node_labels{label_workload_type='gpu-inference'} == 1)",
+        "legendFormat": "Inference nodes"
+      }]
+    },
+    {
+      "title": "Karpenter GPU Node Provisioning Events",
+      "type": "logs",
+      "targets": [{
+        "expr": "{namespace=\"kube-system\", app=\"karpenter\"} |= \"NodePool/gpu\"",
+        "legendFormat": ""
+      }]
+    }
+  ]
+}

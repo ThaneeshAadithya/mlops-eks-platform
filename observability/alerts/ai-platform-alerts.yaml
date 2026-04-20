@@ -1,0 +1,158 @@
+groups:
+
+  # ── GPU Infrastructure ────────────────────────────────────────
+  - name: gpu-infrastructure
+    rules:
+      # GPU memory nearing limit — CUDA OOM incoming
+      # IMPORTANT: GPU OOM is silent. Pod stays Running, requests fail.
+      # Alert at 85%, not 95% — leaves headroom before crash.
+      - alert: GPUMemoryHighUtilization
+        expr: |
+          (nvidia_smi_memory_used_bytes / nvidia_smi_memory_total_bytes) > 0.85
+        for: 2m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "GPU {{ $labels.gpu }} on {{ $labels.node }} at {{ printf \"%.0f\" ($value * 100) }}% memory — CUDA OOM risk"
+          runbook_url: "https://runbooks.internal/gpu-oom"
+
+      # GPU completely idle — wasteful, check Karpenter consolidation
+      - alert: GPUNodeIdle
+        expr: nvidia_smi_utilization_gpu_ratio < 0.05
+        for: 30m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "GPU node {{ $labels.node }} idle 30+ min — check Karpenter consolidation"
+
+      # GPU temperature critical — thermal throttling risk
+      - alert: GPUTemperatureCritical
+        expr: nvidia_smi_temperature_gpu > 85
+        for: 5m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "GPU {{ $labels.gpu }} at {{ $value }}°C — thermal throttling imminent"
+
+  # ── LLM / vLLM Serving ───────────────────────────────────────
+  - name: llm-serving
+    rules:
+      # High request queue — KEDA should be scaling but isn't fast enough
+      - alert: LLMHighRequestQueue
+        expr: vllm:num_requests_waiting > 20
+        for: 3m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "{{ $labels.model_name }} has {{ $value }} requests queued"
+          runbook_url: "https://runbooks.internal/llm-queue"
+
+      # P99 latency exceeding SLO
+      - alert: LLMHighP99Latency
+        expr: |
+          histogram_quantile(0.99,
+            rate(vllm:e2e_request_latency_seconds_bucket[5m])
+          ) > 30
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "{{ $labels.model_name }} P99 latency {{ $value }}s — exceeds 30s SLO"
+
+      # Pod not ready — likely still loading model weights (cold start)
+      - alert: LLMPodNotReady
+        expr: |
+          kube_pod_status_ready{namespace="llm-serving", condition="false"} == 1
+        for: 10m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "LLM pod {{ $labels.pod }} not ready 10+ min — check weight loading"
+
+  # ── Model Quality ─────────────────────────────────────────────
+  - name: model-quality
+    rules:
+      # Model prediction drift — accuracy degrading in production
+      - alert: ModelPredictionDrift
+        expr: |
+          abs(model_prediction_score_avg - model_prediction_score_baseline) > 0.05
+        for: 30m
+        labels:
+          severity: warning
+          team: mlops
+        annotations:
+          summary: "Model {{ $labels.model_name }} predictions drifted > 5% from baseline"
+          runbook_url: "https://runbooks.internal/model-drift"
+
+      # High inference error rate
+      - alert: ModelHighErrorRate
+        expr: |
+          sum(rate(kserve_request_total{status_code!="200"}[5m])) by (model_name)
+          /
+          sum(rate(kserve_request_total[5m])) by (model_name) > 0.01
+        for: 5m
+        labels:
+          severity: critical
+          team: mlops
+        annotations:
+          summary: "{{ $labels.model_name }} error rate {{ printf \"%.1f\" ($value * 100) }}%"
+
+  # ── Training Jobs ─────────────────────────────────────────────
+  - name: training-jobs
+    rules:
+      # Training job running too long — possible hang or stuck
+      - alert: TrainingJobStuck
+        expr: |
+          time() - kube_job_status_start_time{namespace="kubeflow"} > 14400
+          and kube_job_status_succeeded{namespace="kubeflow"} == 0
+        for: 5m
+        labels:
+          severity: warning
+          team: mlops
+        annotations:
+          summary: "Training job {{ $labels.job_name }} running > 4h without completing"
+
+      # Spot interruption during training — checkpoint restore needed
+      - alert: TrainingSpotInterruption
+        expr: |
+          increase(kube_pod_status_phase{namespace="kubeflow", phase="Failed"}[10m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+          team: mlops
+        annotations:
+          summary: "Training pod failed — likely Spot interruption. Check checkpoint restore."
+          runbook_url: "https://runbooks.internal/spot-interruption"
+
+---
+# ── Recording rules — efficient dashboard queries ──────────────
+groups:
+  - name: gpu-recording-rules
+    rules:
+      # Token throughput per model
+      - record: vllm:tokens_per_second
+        expr: sum(rate(vllm:generation_tokens_total[1m])) by (model_name)
+
+      # Approximate cost per 1k tokens (g5.xlarge = $1.006/hr)
+      - record: vllm:cost_per_1k_tokens
+        expr: |
+          (0.000279 / 60)
+          /
+          (sum(rate(vllm:generation_tokens_total[1m])) by (model_name) / 1000)
+
+      # GPU utilization average across inference nodes
+      - record: gpu:utilization_avg
+        expr: avg(nvidia_smi_utilization_gpu_ratio) by (node)
+
+      # Inference SLO compliance — % requests under 10s
+      - record: kserve:slo_compliance_ratio
+        expr: |
+          sum(rate(kserve_request_duration_seconds_bucket{le="10"}[5m])) by (model_name)
+          /
+          sum(rate(kserve_request_duration_seconds_count[5m])) by (model_name)

@@ -1,0 +1,103 @@
+# ─────────────────────────────────────────────────────────────
+# KEDA — Event-Driven Autoscaling for AI Workloads
+# Scale on: SQS queue depth / Kafka lag / Prometheus metrics / cron
+# ─────────────────────────────────────────────────────────────
+
+# ── 1. Scale batch inference on SQS queue depth ───────────────
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: batch-inference-scaler
+  namespace: model-serving
+spec:
+  scaleTargetRef:
+    name: batch-inference-worker
+  minReplicaCount: 0      # scale to zero when queue empty
+  maxReplicaCount: 30
+  cooldownPeriod: 120
+
+  triggers:
+    - type: aws-sqs-queue
+      authenticationRef:
+        name: keda-aws-irsa
+      metadata:
+        queueURL: https://sqs.us-east-1.amazonaws.com/ACCOUNT_ID/ml-inference-queue
+        queueLength: "5"   # 1 pod per 5 messages
+        awsRegion: us-east-1
+        identityOwner: operator
+
+---
+# ── 2. Scale training queue workers on Kafka lag ──────────────
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: training-job-scaler
+  namespace: kubeflow
+spec:
+  scaleTargetRef:
+    name: training-dispatcher
+  minReplicaCount: 1
+  maxReplicaCount: 10
+  cooldownPeriod: 300     # slow scale-down — training jobs are long
+
+  triggers:
+    - type: kafka
+      metadata:
+        bootstrapServers: msk-broker.us-east-1.amazonaws.com:9092
+        consumerGroup: training-jobs-group
+        topic: training-requests
+        lagThreshold: "1"   # 1 worker per pending job
+
+---
+# ── 3. Scale inference on Prometheus RPS ─────────────────────
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: recommendation-rps-scaler
+  namespace: model-serving
+spec:
+  scaleTargetRef:
+    name: recommendation-engine
+  minReplicaCount: 2
+  maxReplicaCount: 30
+  cooldownPeriod: 180
+
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus.observability.svc:9090
+        metricName: recommendation_rps
+        query: sum(rate(kserve_request_total{model_name="recommendation-engine"}[2m]))
+        threshold: "50"    # scale at 50 rps per replica
+
+---
+# ── 4. Cron — pre-warm GPU pool before business hours ─────────
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: gpu-prewarm-scaler
+  namespace: llm-serving
+spec:
+  scaleTargetRef:
+    name: llama3-8b
+  minReplicaCount: 2
+  maxReplicaCount: 10
+
+  triggers:
+    - type: cron
+      metadata:
+        timezone: Asia/Kolkata
+        start: "0 8 * * 1-5"    # 8 AM IST weekdays — pre-warm
+        end:   "0 22 * * 1-5"   # 10 PM IST
+        desiredReplicas: "6"
+
+---
+# ── TriggerAuthentication — IRSA, zero hardcoded keys ─────────
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: keda-aws-irsa
+  namespace: model-serving
+spec:
+  podIdentity:
+    provider: aws

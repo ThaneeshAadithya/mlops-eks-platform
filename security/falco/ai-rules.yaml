@@ -1,0 +1,61 @@
+customRules:
+  ai-platform-rules.yaml: |-
+
+    # ── Crypto mining detection inside ML pods ────────────────────
+    # ML pods have GPUs — prime targets for crypto mining if compromised
+    - rule: Crypto Mining in ML Pod
+      desc: Crypto miner detected in ML serving pod — GPU hijack
+      condition: >
+        spawned_process
+        and container
+        and container.name in (llama3-8b, fraud-transformer, recommendation-engine)
+        and proc.name in (xmrig, minerd, cryptonight, ethminer, cgminer, nbminer)
+      output: >
+        CRITICAL: Crypto miner in ML pod
+        (pod=%container.name image=%container.image.repository proc=%proc.name)
+      priority: CRITICAL
+      tags: [cryptomining, gpu, ml]
+
+    # ── Unexpected outbound from inference pods ───────────────────
+    - rule: Unexpected Inference Pod Egress
+      desc: Inference pod making unexpected external connection
+      condition: >
+        outbound
+        and container.name in (llama3-8b, fraud-transformer)
+        and not fd.sip.name in (prometheus.observability, loki.observability,
+                                 s3.amazonaws.com, ecr.us-east-1.amazonaws.com)
+        and not fd.sport in (443, 8080, 8000)
+      output: >
+        Unexpected egress from inference pod
+        (pod=%container.name dest=%fd.cip:%fd.cport)
+      priority: WARNING
+      tags: [network, ml, inference]
+
+    # ── Model file access from unexpected process ─────────────────
+    - rule: Unexpected Model File Access
+      desc: Process other than vLLM reading model weight files
+      condition: >
+        open_read
+        and container
+        and fd.name startswith /model-cache/
+        and not proc.name in (python, python3, server)
+      output: >
+        Unexpected access to model cache files
+        (proc=%proc.name file=%fd.name container=%container.name)
+      priority: WARNING
+      tags: [ml, model-theft]
+
+    # ── Shell in serving pod ──────────────────────────────────────
+    - rule: Shell in Inference Pod
+      desc: Shell spawned in production inference pod
+      condition: >
+        spawned_process
+        and container
+        and container.name in (llama3-8b, fraud-transformer, recommendation-engine)
+        and proc.name in (bash, sh, zsh, ash, dash)
+        and not proc.pname in (containerd-shim)
+      output: >
+        Shell in inference pod — possible intrusion
+        (pod=%container.name shell=%proc.name parent=%proc.pname)
+      priority: ERROR
+      tags: [shell, intrusion, ml]

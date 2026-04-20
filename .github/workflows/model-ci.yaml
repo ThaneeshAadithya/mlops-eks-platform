@@ -1,0 +1,169 @@
+name: Model CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'kubeflow/pipelines/**'
+      - 'models/**'
+  workflow_dispatch:
+    inputs:
+      model_name:
+        description: 'Model to retrain'
+        required: true
+        default: 'fraud-detection'
+      min_auc:
+        description: 'Minimum AUC threshold'
+        default: '0.92'
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.us-east-1.amazonaws.com
+  MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_URI }}
+
+jobs:
+
+  # ── 1. Lint & validate pipeline code ─────────────────────────
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - run: pip install kfp mlflow xgboost scikit-learn black flake8
+      - run: black --check kubeflow/
+      - run: flake8 kubeflow/ --max-line-length=100
+      - name: Compile pipeline (validates syntax)
+        run: |
+          cd kubeflow/pipelines
+          python fraud_detection_pipeline.py
+          echo "Pipeline compiled OK"
+
+  # ── 2. Build & push model serving image ──────────────────────
+  build:
+    name: Build & Push
+    runs-on: ubuntu-latest
+    needs: lint
+    if: github.ref == 'refs/heads/main'
+    outputs:
+      image-tag: ${{ steps.meta.outputs.tags }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure AWS credentials (OIDC — no hardcoded keys)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.GHA_MLOPS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@v2
+      - uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: ${{ env.ECR_REGISTRY }}/fraud-transformer
+          tags: |
+            type=sha,prefix=sha-,format=short
+      - uses: docker/build-push-action@v5
+        with:
+          context: models/fraud-detection/transformer/
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          platforms: linux/amd64,linux/arm64
+
+  # ── 3. CVE scan (block critical vulnerabilities) ─────────────
+  trivy-scan:
+    name: CVE Scan
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ needs.build.outputs.image-tag }}
+          severity: CRITICAL
+          exit-code: "1"    # fail build on critical CVEs
+
+  # ── 4. Run training pipeline on EKS ──────────────────────────
+  train:
+    name: Train Model
+    runs-on: ubuntu-latest
+    needs: [build, trivy-scan]
+    environment: staging
+    outputs:
+      auc-roc: ${{ steps.wait.outputs.auc-roc }}
+      model-version: ${{ steps.wait.outputs.model-version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.GHA_MLOPS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Connect to EKS
+        run: |
+          aws eks update-kubeconfig \
+            --name mlops-platform-prod \
+            --region ${{ env.AWS_REGION }}
+      - name: Submit Kubeflow pipeline run
+        id: submit
+        run: |
+          pip install kfp
+          python - <<'EOF'
+          import kfp, os
+          client = kfp.Client(host="${{ secrets.KUBEFLOW_HOST }}")
+          run = client.create_run_from_pipeline_package(
+              pipeline_file="kubeflow/pipelines/fraud_detection_pipeline.yaml",
+              arguments={
+                  "experiment_name": "${{ github.event.inputs.model_name || 'fraud-detection' }}",
+                  "min_auc_threshold": float("${{ github.event.inputs.min_auc || '0.92' }}"),
+              },
+              run_name="ci-${{ github.sha[:8] }}"
+          )
+          print(f"Run ID: {run.run_id}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"run-id={run.run_id}\n")
+          EOF
+
+      - name: Wait for completion
+        id: wait
+        timeout-minutes: 120
+        run: |
+          pip install kfp mlflow
+          python - <<'EOF'
+          import kfp, time, sys, os
+          client = kfp.Client(host="${{ secrets.KUBEFLOW_HOST }}")
+          run_id = "${{ steps.submit.outputs.run-id }}"
+          while True:
+              run = client.get_run(run_id)
+              status = run.run.status
+              print(f"Status: {status}")
+              if status == "Succeeded": break
+              if status in ("Failed", "Error"):
+                  print(f"Pipeline failed: {status}")
+                  sys.exit(1)
+              time.sleep(30)
+          EOF
+
+  # ── 5. Notify result to Slack ─────────────────────────────────
+  notify:
+    name: Notify
+    runs-on: ubuntu-latest
+    needs: train
+    if: always()
+    steps:
+      - uses: slackapi/slack-github-action@v1.26
+        with:
+          payload: |
+            {
+              "text": "*Model Training*: ${{ needs.train.result == 'success' && 'Succeeded' || 'Failed' }}",
+              "blocks": [{
+                "type": "section",
+                "text": {
+                  "type": "mrkdwn",
+                  "text": "*Model:* fraud-detection\n*AUC:* ${{ needs.train.outputs.auc-roc }}\n*Status:* ${{ needs.train.result }}\n*Run:* <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View>"
+                }
+              }]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_MLOPS_WEBHOOK }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK

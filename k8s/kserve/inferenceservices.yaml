@@ -1,0 +1,116 @@
+# ─────────────────────────────────────────────────────────────
+# KServe — Classical ML Model Serving
+# sklearn / PyTorch / ONNX (GPU-accelerated)
+# Scale-to-zero when idle (cost saving)
+# ─────────────────────────────────────────────────────────────
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: model-serving
+  labels:
+    istio-injection: enabled
+    serving.kserve.io/inferenceservice: enabled
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kserve-sa
+  namespace: model-serving
+  annotations:
+    eks.amazonaws.com/role-arn: "arn:aws:iam::ACCOUNT_ID:role/kserve-irsa-prod"
+
+---
+# ── Fraud detection model (sklearn) ──────────────────────────
+apiVersion: serving.kserve.io/v1beta1
+kind: InferenceService
+metadata:
+  name: fraud-detection
+  namespace: model-serving
+  annotations:
+    serving.kserve.io/deploymentMode: Serverless
+spec:
+  predictor:
+    serviceAccountName: kserve-sa
+    minReplicas: 0         # scale to zero off-hours
+    maxReplicas: 20
+    scaleTarget: 5         # 5 rps per replica
+    scaleMetric: rps
+
+    sklearn:
+      storageUri: s3://ml-models-prod/fraud-detection/v2/
+      protocolVersion: v2
+      resources:
+        requests: { cpu: "500m", memory: "512Mi" }
+        limits:   { cpu: "2",    memory: "2Gi"   }
+
+---
+# ── Recommendation engine (PyTorch) ──────────────────────────
+apiVersion: serving.kserve.io/v1beta1
+kind: InferenceService
+metadata:
+  name: recommendation-engine
+  namespace: model-serving
+spec:
+  predictor:
+    serviceAccountName: kserve-sa
+    minReplicas: 2         # keep warm — user-facing, latency sensitive
+    maxReplicas: 30
+
+    pytorch:
+      storageUri: s3://ml-models-prod/recommendation/latest/
+      protocolVersion: v2
+      resources:
+        requests: { cpu: "2", memory: "4Gi" }
+        limits:   { cpu: "4", memory: "8Gi" }
+
+---
+# ── Image classifier (ONNX + GPU) ────────────────────────────
+apiVersion: serving.kserve.io/v1beta1
+kind: InferenceService
+metadata:
+  name: image-classifier-gpu
+  namespace: model-serving
+spec:
+  predictor:
+    serviceAccountName: kserve-sa
+    minReplicas: 1
+    maxReplicas: 10
+
+    tolerations:
+      - key: nvidia.com/gpu
+        value: "true"
+        effect: NoSchedule
+
+    onnx:
+      storageUri: s3://ml-models-prod/image-classifier/model.onnx
+      resources:
+        requests:
+          cpu: "2"
+          memory: "8Gi"
+          nvidia.com/gpu: "1"
+        limits:
+          cpu: "4"
+          memory: "16Gi"
+          nvidia.com/gpu: "1"
+
+---
+# ── Canary rollout — 10% traffic to new version ───────────────
+# Promotes to 100% after AnalysisRun passes quality check
+apiVersion: serving.kserve.io/v1beta1
+kind: InferenceService
+metadata:
+  name: fraud-detection-canary
+  namespace: model-serving
+  annotations:
+    serving.kserve.io/deploymentMode: RawDeployment
+spec:
+  predictor:
+    canaryTrafficPercent: 10
+    serviceAccountName: kserve-sa
+    sklearn:
+      storageUri: s3://ml-models-prod/fraud-detection/v3-candidate/
+    resources:
+      requests: { cpu: "500m", memory: "512Mi" }
+      limits:   { cpu: "2",    memory: "2Gi"   }
